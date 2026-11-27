@@ -1,0 +1,172 @@
+name: Hard generation cut
+
+# Intentionally manual-only. Never add push, pull_request, schedule, or workflow_call.
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type CUT HISTORY to replace master with a one-commit snapshot'
+        required: true
+        type: string
+      version_tag:
+        description: 'Version tag to move to the snapshot (empty = highest reachable SemVer tag, or 0.0.0 if none exists)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: hard-generation-cut
+  cancel-in-progress: false
+
+jobs:
+  cut:
+    name: Archive old generation and replace master
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Validate confirmation
+        shell: bash
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          SELECTED_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRMATION" != "CUT HISTORY" ]]; then
+            echo "::error title=History cut not started::Enter CUT HISTORY exactly. No branches or tags were changed."
+            exit 1
+          fi
+          if [[ "$SELECTED_REF" != "refs/heads/master" ]]; then
+            echo "::error title=Wrong branch selected::Select master in the Run workflow dialog. Selected: $SELECTED_REF. No branches or tags were changed."
+            exit 1
+          fi
+
+      - name: Check out complete repository history
+        uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0
+          fetch-tags: true
+          # Define HISTORY_CUT_TOKEN as a fine-grained PAT or GitHub App token
+          # when repository rules do not let GITHUB_TOKEN force-update master/tags.
+          token: ${{ secrets.HISTORY_CUT_TOKEN || github.token }}
+
+      - name: Create generation archive and snapshot root
+        shell: bash
+        env:
+          EVENT_REF: ${{ github.ref }}
+          EXPECTED_MASTER_SHA: ${{ github.sha }}
+          REQUESTED_VERSION_TAG: ${{ inputs.version_tag }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [[ "$EVENT_REF" != "refs/heads/master" ]]; then
+            echo "::error title=Wrong branch selected::Select master in the Run workflow dialog. Selected: $EVENT_REF. No branches or tags were changed."
+            exit 1
+          fi
+          git fetch --force --prune --tags origin \
+            '+refs/heads/*:refs/remotes/origin/*'
+
+          old_master_sha="$(git rev-parse refs/remotes/origin/master)"
+          if [[ "$old_master_sha" != "$EXPECTED_MASTER_SHA" ]]; then
+            echo "origin/master changed after this run was started; refusing the cut." >&2
+            echo "Expected: $EXPECTED_MASTER_SHA" >&2
+            echo "Current:  $old_master_sha" >&2
+            exit 1
+          fi
+
+          max_generation=0
+          while IFS= read -r branch; do
+            if [[ "$branch" =~ ^G([1-9][0-9]*)$ ]]; then
+              number="${BASH_REMATCH[1]}"
+              (( number > max_generation )) && max_generation="$number"
+            fi
+          done < <(git for-each-ref --format='%(refname:strip=3)' refs/remotes/origin)
+
+          archive_generation=$((max_generation + 1))
+          next_generation=$((archive_generation + 1))
+          archive_branch="G${archive_generation}"
+
+          if git show-ref --verify --quiet "refs/remotes/origin/$archive_branch"; then
+            echo "Archive branch $archive_branch already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+
+          version_tag="$REQUESTED_VERSION_TAG"
+          version_tag_existed=true
+          if [[ -z "$version_tag" ]]; then
+            version_tag="$({
+              git tag --merged "$old_master_sha" --sort=-version:refname \
+                | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' \
+                | grep -Ev -- '-G[1-9][0-9]*$' \
+                | head -n 1
+            } || true)"
+          fi
+
+          if [[ -z "$version_tag" ]]; then
+            version_tag="0.0.0"
+            version_tag_existed=false
+            if git show-ref --verify --quiet "refs/tags/$version_tag"; then
+              echo "Fallback tag '$version_tag' already exists but is not reachable from master." >&2
+              exit 1
+            fi
+            echo "No reachable SemVer tag found; creating initial tag '$version_tag'."
+          fi
+          if [[ "$version_tag_existed" == true ]] && ! git show-ref --verify --quiet "refs/tags/$version_tag"; then
+            echo "Tag '$version_tag' does not exist." >&2
+            exit 1
+          fi
+
+          if [[ "$version_tag_existed" == true ]]; then
+            original_tag_commit="$(git rev-list -n 1 "$version_tag")"
+          else
+            original_tag_commit="$old_master_sha"
+          fi
+          if [[ "$version_tag_existed" == true ]] && ! git merge-base --is-ancestor "$original_tag_commit" "$old_master_sha"; then
+            echo "Tag '$version_tag' is not reachable from master." >&2
+            exit 1
+          fi
+
+          archive_tag="${version_tag}-${archive_branch}"
+          if git show-ref --verify --quiet "refs/tags/$archive_tag"; then
+            echo "Archive tag '$archive_tag' already exists; refusing to overwrite it." >&2
+            exit 1
+          fi
+
+          tree_sha="$(git rev-parse "${old_master_sha}^{tree}")"
+          new_master_sha="$(
+            printf '%s\n' "Moved to G${next_generation} [skip ci]" \
+              | git commit-tree "$tree_sha"
+          )"
+
+          # Preserve the old tag target under a generation-qualified SemVer
+          # prerelease tag, then put the original version tag on the new root.
+          git tag -a "$archive_tag" "$original_tag_commit" \
+            -m "Archive $version_tag in $archive_branch"
+          git tag -f -a "$version_tag" "$new_master_sha" \
+            -m "Start G${next_generation} from $version_tag snapshot"
+
+          echo "Planned hard cut:"
+          echo "  $archive_branch -> $old_master_sha (complete previous history)"
+          echo "  master -> $new_master_sha (new root; same file tree)"
+          echo "  $archive_tag -> $original_tag_commit (previous tag target)"
+          echo "  $version_tag -> $new_master_sha (new snapshot root)"
+
+          # One atomic transaction: either all branch/tag changes land, or none do.
+          git push --atomic origin \
+            "$old_master_sha:refs/heads/$archive_branch" \
+            "+$new_master_sha:refs/heads/master" \
+            "$archive_tag:refs/tags/$archive_tag" \
+            "+$version_tag:refs/tags/$version_tag"
+
+          git fetch --force --tags origin master "$archive_branch"
+          test "$(git rev-parse refs/remotes/origin/master)" = "$new_master_sha"
+          test "$(git rev-list --parents -n 1 "$new_master_sha" | wc -w)" -eq 1
+          test "$(git rev-parse "${new_master_sha}^{tree}")" = "$tree_sha"
+          test "$(git rev-parse refs/remotes/origin/$archive_branch)" = "$old_master_sha"
+
+          echo "Hard cut completed. master now starts G${next_generation}; $archive_branch keeps the full prior history."
