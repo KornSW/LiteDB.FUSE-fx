@@ -9,7 +9,7 @@ on:
         required: true
         type: string
       version_tag:
-        description: 'Version tag to move to the snapshot (empty = highest reachable SemVer tag)'
+        description: 'Version tag to move to the snapshot (empty = highest reachable SemVer tag, or 0.0.0 if none exists)'
         required: false
         type: string
 
@@ -97,6 +97,7 @@ jobs:
           fi
 
           version_tag="$REQUESTED_VERSION_TAG"
+          version_tag_existed=true
           if [[ -z "$version_tag" ]]; then
             version_tag="$({
               git tag --merged "$old_master_sha" --sort=-version:refname \
@@ -107,16 +108,25 @@ jobs:
           fi
 
           if [[ -z "$version_tag" ]]; then
-            echo "No reachable SemVer tag found. Supply version_tag explicitly." >&2
-            exit 1
+            version_tag="0.0.0"
+            version_tag_existed=false
+            if git show-ref --verify --quiet "refs/tags/$version_tag"; then
+              echo "Fallback tag '$version_tag' already exists but is not reachable from master." >&2
+              exit 1
+            fi
+            echo "No reachable SemVer tag found; creating initial tag '$version_tag'."
           fi
-          if ! git show-ref --verify --quiet "refs/tags/$version_tag"; then
+          if [[ "$version_tag_existed" == true ]] && ! git show-ref --verify --quiet "refs/tags/$version_tag"; then
             echo "Tag '$version_tag' does not exist." >&2
             exit 1
           fi
 
-          original_tag_commit="$(git rev-list -n 1 "$version_tag")"
-          if ! git merge-base --is-ancestor "$original_tag_commit" "$old_master_sha"; then
+          if [[ "$version_tag_existed" == true ]]; then
+            original_tag_commit="$(git rev-list -n 1 "$version_tag")"
+          else
+            original_tag_commit="$old_master_sha"
+          fi
+          if [[ "$version_tag_existed" == true ]] && ! git merge-base --is-ancestor "$original_tag_commit" "$old_master_sha"; then
             echo "Tag '$version_tag' is not reachable from master." >&2
             exit 1
           fi
